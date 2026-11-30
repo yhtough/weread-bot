@@ -2,7 +2,7 @@ name: Daily Random Reading
 
 on:
   schedule:
-    - cron: '0 9-21 * * *'
+    - cron: '0 9-22 * * *'
       timezone: 'Asia/Shanghai'
   workflow_dispatch:
     inputs:
@@ -37,7 +37,7 @@ jobs:
 
           today="$(TZ=Asia/Shanghai date +%F)"
           current_hour="$(TZ=Asia/Shanghai date +%-H)"
-          target_hour="$(RUN_DATE="$today" python3 -c 'import hashlib, os; d=os.environ["RUN_DATE"]; r=os.environ["REPOSITORY"]; print(9 + int.from_bytes(hashlib.sha256(f"{r}:{d}".encode()).digest()[:4], "big") % 13)')"
+          target_hour="$(RUN_DATE="$today" python3 -c 'import hashlib, os; d=os.environ["RUN_DATE"]; r=os.environ["REPOSITORY"]; print(9 + int.from_bytes(hashlib.sha256(f"{r}:{d}".encode()).digest()[:4], "big") % 14)')"
 
           if [[ "$current_hour" == "$target_hour" ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
