@@ -61,7 +61,7 @@ jobs:
         if: steps.select.outputs.run == 'true'
         run: python -m pip install -r requirements.txt
 
-      - name: Resolve target duration      - name: Load the full allowed book catalog
+      - name: Load the full allowed book catalog
         if: steps.select.outputs.run == 'true'
         env:
           WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
