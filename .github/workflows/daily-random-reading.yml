@@ -1,0 +1,129 @@
+name: Daily Random Reading
+
+on:
+  schedule:
+    - cron: '0 9-21 * * *'
+      timezone: 'Asia/Shanghai'
+  workflow_dispatch:
+    inputs:
+      target_duration:
+        description: '目标阅读时长（分钟）'
+        required: false
+        default: '30-50'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weread-daily-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Select the daily randomized hour
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          today="$(TZ=Asia/Shanghai date +%F)"
+          current_hour="$(TZ=Asia/Shanghai date +%-H)"
+          target_hour="$(RUN_DATE="$today" python3 -c 'import hashlib, os; d=os.environ["RUN_DATE"]; r=os.environ["REPOSITORY"]; print(9 + int.from_bytes(hashlib.sha256(f"{r}:{d}".encode()).digest()[:4], "big") % 13)')"
+
+          if [[ "$current_hour" == "$target_hour" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "今日抽中的运行时间：${target_hour}:00（Asia/Shanghai）"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "本次检查不运行；今日抽中 ${target_hour}:00（Asia/Shanghai）。"
+          fi
+
+      - name: Check out repository
+        if: steps.select.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: steps.select.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        if: steps.select.outputs.run == 'true'
+        run: python -m pip install -r requirements.txt
+
+      - name: Resolve target duration
+        if: steps.select.outputs.run == 'true'
+        id: duration
+        env:
+          INPUT_DURATION: ${{ github.event.inputs.target_duration }}
+          SECRET_DURATION: ${{ secrets.TARGET_DURATION }}
+        run: |
+          target_duration="$INPUT_DURATION"
+          if [[ -z "$target_duration" ]]; then
+            target_duration="$SECRET_DURATION"
+          fi
+          if [[ -z "$target_duration" ]]; then
+            target_duration="30-50"
+          fi
+          echo "value=$target_duration" >> "$GITHUB_OUTPUT"
+
+      - name: Check required secrets
+        if: steps.select.outputs.run == 'true'
+        env:
+          WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
+          BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
+        run: |
+          if [[ -z "$WEREAD_CURL_STRING" ]]; then
+            echo "Missing repository secret: WEREAD_CURL_STRING" >&2
+            exit 1
+          fi
+          if [[ -z "$BARK_DEVICE_KEY" ]]; then
+            echo "Missing repository secret: BARK_DEVICE_KEY" >&2
+            exit 1
+          fi
+
+      - name: Send start notification to iPhone
+        if: steps.select.outputs.run == 'true'
+        env:
+          BARK_SERVER: ${{ secrets.BARK_SERVER || 'https://api.day.app' }}
+          BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
+          TARGET_DURATION: ${{ steps.duration.outputs.value }}
+        run: |
+          payload="$(python3 -c 'import json, os; duration=os.environ["TARGET_DURATION"]; print(json.dumps({"title":"微信读书任务开始", "body":f"今日阅读任务已启动，目标时长 {duration} 分钟。"}))')"
+          if ! curl --fail --silent --show-error --max-time 15 -X POST "${BARK_SERVER%/}/${BARK_DEVICE_KEY}" -H 'Content-Type: application/json' --data "$payload" --output /dev/null; then
+            echo "::warning::Bark 启动通知发送失败；仍继续运行任务。"
+          fi
+
+      - name: Run WeRead Bot
+        if: steps.select.outputs.run == 'true'
+        env:
+          WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
+          TARGET_DURATION: ${{ steps.duration.outputs.value }}
+          BARK_SERVER: ${{ secrets.BARK_SERVER || 'https://api.day.app' }}
+          BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
+          BARK_SOUND: ${{ secrets.BARK_SOUND }}
+          NOTIFICATION_ENABLED: 'true'
+          NOTIFICATION_ONLY_ON_FAILURE: 'false'
+          TZ: Asia/Shanghai
+        run: python weread-bot.py
+
+      - name: Upload run logs
+        if: always() && steps.select.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: weread-runtime-${{ github.run_id }}
+          path: |
+            logs/weread.log
+            logs/run-history.json
+          if-no-files-found: warn
+          retention-days: 7
