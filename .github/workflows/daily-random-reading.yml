@@ -61,6 +61,82 @@ jobs:
         if: steps.select.outputs.run == 'true'
         run: python -m pip install -r requirements.txt
 
+      - name: Resolve target duration      - name: Load the full allowed book catalog
+        if: steps.select.outputs.run == 'true'
+        env:
+          WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
+          ALLOWED_BOOK_ID: a57325c05c8ed3a57224187
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import yaml
+          import requests
+
+          raw_curl = os.environ["WEREAD_CURL_STRING"]
+          cookie_match = re.search(r"-b '([^']+)'", raw_curl)
+          if cookie_match:
+              cookie_string = cookie_match.group(1)
+          else:
+              header_match = re.search(r"-H 'cookie: ([^']+)'", raw_curl, re.I)
+              cookie_string = header_match.group(1) if header_match else ""
+          cookies = {}
+          for item in cookie_string.split(";"):
+              if "=" in item:
+                  key, value = item.strip().split("=", 1)
+                  cookies[key] = value
+          if not cookies:
+              raise SystemExit("Could not extract cookies from WEREAD_CURL_STRING")
+
+          response = requests.post(
+              "https://weread.qq.com/web/book/chapterInfos",
+              headers={
+                  "Content-Type": "application/json;charset=UTF-8",
+                  "Origin": "https://weread.qq.com",
+                  "Referer": "https://weread.qq.com/",
+                  "User-Agent": "Mozilla/5.0",
+              },
+              cookies=cookies,
+              json={"bookIds": [os.environ["ALLOWED_BOOK_ID"]]},
+              timeout=30,
+          )
+          response.raise_for_status()
+          payload = response.json()
+          books = payload.get("data", []) if isinstance(payload, dict) else payload
+          if isinstance(books, dict):
+              books = [books]
+          book = next(
+              (item for item in books if str(item.get("bookId", "")) == os.environ["ALLOWED_BOOK_ID"]),
+              None,
+          )
+          if book is None:
+              raise SystemExit("WeRead did not return the configured book catalog")
+          chapters = book.get("updated") or book.get("chapters") or []
+          chapters = [
+              {"chapter_id": str(item["chapterUid"]), "chapter_index": item.get("chapterIdx")}
+              for item in chapters
+              if item.get("chapterUid") is not None
+          ]
+          if not chapters:
+              raise SystemExit("WeRead returned an empty chapter catalog")
+          config = {
+              "curl_config": {"file_path": "curl_command.txt"},
+              "reading": {
+                  "mode": "sequential",
+                  "use_curl_data_first": False,
+                  "fallback_to_config": True,
+                  "books": [{
+                      "name": "明朝那些事儿",
+                      "book_id": os.environ["ALLOWED_BOOK_ID"],
+                      "chapters": chapters,
+                  }],
+              },
+          }
+          with open("config.yaml", "w", encoding="utf-8") as output:
+              yaml.safe_dump(config, output, allow_unicode=True, sort_keys=False)
+          print(f"已载入限定书籍目录：明朝那些事儿，共 {len(chapters)} 个章节；cURL 书目优先已关闭。")
+          PY
+
       - name: Resolve target duration
         if: steps.select.outputs.run == 'true'
         id: duration
