@@ -77,7 +77,7 @@ jobs:
           book_title = str(book_info.get("title") or "")
           if not book_id.isdigit():
               raise SystemExit("Reader page did not provide a numeric catalog bookId")
-          if book_title != "明朝那些事儿":
+          if not book_title.startswith("明朝那些事儿"):
               raise SystemExit(f"Unexpected title for configured reader URL: {book_title!r}")
 
           def weread_id(value):
