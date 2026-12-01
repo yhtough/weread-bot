@@ -2,8 +2,8 @@ name: Daily Random Reading
 
 on:
   schedule:
-    - cron: '0 9-22 * * *'
-      timezone: 'Asia/Shanghai'
+    - cron: '0 1-14 * * *'
+      timezone: 'UTC'
   workflow_dispatch:
     inputs:
       target_duration:
