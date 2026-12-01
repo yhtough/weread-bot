@@ -117,7 +117,7 @@ jobs:
               book = None
           if book is None:
               errcode = payload.get("errcode", payload.get("code")) if isinstance(payload, dict) else None
-              raise SystemExit(f"No catalog for formal bookId; HTTP {response.status_code}; errcode={errcode}; response_type={type(payload).__name__}")
+              raise SystemExit(f"No catalog; payload_keys={list(payload)[:20] if isinstance(payload, dict) else []}; data_type={type(data).__name__}; data_keys={list(data)[:20] if isinstance(data, dict) else []}; samples={[list(x)[:20] if isinstance(x, dict) else type(x).__name__ for x in data[:5]] if isinstance(data, list) else {str(k): (list(v)[:20] if isinstance(v, dict) else type(v).__name__) for k, v in list(data.items())[:10]} if isinstance(data, dict) else []}")
           chapters = book.get("updated") or book.get("chapters") or []
           chapters = [{"chapter_id": weread_id(item["chapterUid"]), "chapter_index": item.get("chapterIdx")} for item in chapters if item.get("chapterUid") is not None]
           if not chapters:
