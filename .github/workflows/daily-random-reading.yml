@@ -47,28 +47,85 @@ jobs:
         if: steps.select.outputs.run == 'true'
         env:
           WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
-          ALLOWED_BOOK_ID: a57325c05c8ed3a57224187
+          ALLOWED_BOOK_HASH: a57325c05c8ed3a57224187
         run: |
           python - <<'PY'
-          import os, re, yaml, requests
+          import hashlib
+          import json
+          import os
+          import re
+          import yaml
+          import requests
+
           raw_curl = os.environ["WEREAD_CURL_STRING"]
           match = re.search(r"-b '([^']+)'", raw_curl) or re.search(r"-H 'cookie: ([^']+)'", raw_curl, re.I)
           cookie_string = match.group(1) if match else ""
           cookies = dict(item.strip().split("=", 1) for item in cookie_string.split(";") if "=" in item)
-          if not cookies: raise SystemExit("Could not extract cookies from WEREAD_CURL_STRING")
-          response = requests.post("https://weread.qq.com/web/book/chapterInfos", headers={"Content-Type":"application/json;charset=UTF-8", "Origin":"https://weread.qq.com", "Referer":"https://weread.qq.com/", "User-Agent":"Mozilla/5.0"}, cookies=cookies, json={"bookIds":[os.environ["ALLOWED_BOOK_ID"]],"synckeys":[0]}, timeout=30)
+          if not cookies:
+              raise SystemExit("Could not extract cookies from WEREAD_CURL_STRING")
+
+          headers = {"Origin": "https://weread.qq.com", "Referer": "https://weread.qq.com/", "User-Agent": "Mozilla/5.0"}
+          book_hash = os.environ["ALLOWED_BOOK_HASH"]
+          reader = requests.get(f"https://weread.qq.com/web/reader/{book_hash}", headers=headers, cookies=cookies, timeout=30)
+          reader.raise_for_status()
+          state_match = re.search(r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*;\s*\(function", reader.text, re.S)
+          if not state_match:
+              raise SystemExit("Could not read target book metadata from WeRead reader page")
+          reader_state = json.loads(state_match.group(1))
+          book_info = reader_state.get("reader", {}).get("bookInfo", {})
+          book_id = str(book_info.get("bookId") or "")
+          book_title = str(book_info.get("title") or "")
+          if not book_id.isdigit():
+              raise SystemExit("Reader page did not provide a numeric catalog bookId")
+          if book_title != "明朝那些事儿":
+              raise SystemExit(f"Unexpected title for configured reader URL: {book_title!r}")
+
+          def weread_id(value):
+              value = str(value)
+              digest = hashlib.md5(value.encode("utf-8")).hexdigest()
+              result = digest[:3]
+              if re.fullmatch(r"\d+", value):
+                  chunks = [format(int(value[i:i + 9]), "x") for i in range(0, len(value), 9)]
+                  type_flag = "3"
+              else:
+                  chunks = ["".join(format(ord(char), "x") for char in value)]
+                  type_flag = "4"
+              result += type_flag + "2" + digest[-2:]
+              for index, chunk in enumerate(chunks):
+                  result += format(len(chunk), "x").zfill(2) + chunk
+                  if index < len(chunks) - 1:
+                      result += "g"
+              if len(result) < 20:
+                  result += digest[:20 - len(result)]
+              result += hashlib.md5(result.encode("utf-8")).hexdigest()[:3]
+              return result
+
+          response = requests.post("https://weread.qq.com/web/book/chapterInfos", headers={**headers, "Content-Type": "application/json;charset=UTF-8"}, cookies=cookies, json={"bookIds": [book_id], "synckeys": [0]}, timeout=30)
           response.raise_for_status()
           payload = response.json()
-          books = payload.get("data", []) if isinstance(payload, dict) else payload
-          if isinstance(books, dict): books = [dict(books[os.environ["ALLOWED_BOOK_ID"]], bookId=os.environ["ALLOWED_BOOK_ID"])] if os.environ["ALLOWED_BOOK_ID"] in books else [books] if "bookId" in books else [dict(v, bookId=k) for k, v in books.items() if isinstance(v, dict)]
-          book = next((b for b in books if str(b.get("bookId", "")) == os.environ["ALLOWED_BOOK_ID"]), None)
-          if not book: raise SystemExit(f"WeRead did not return book {os.environ['ALLOWED_BOOK_ID']}; HTTP {response.status_code}; errcode={payload.get('errcode', payload.get('code')) if isinstance(payload, dict) else 'n/a'}; data_keys={list(payload.get('data', {}).keys())[:20] if isinstance(payload, dict) and isinstance(payload.get('data'), dict) else 'n/a'}")
+          data = payload.get("data", []) if isinstance(payload, dict) else payload
+          if isinstance(data, dict):
+              if book_id in data and isinstance(data[book_id], dict):
+                  book = dict(data[book_id], bookId=book_id)
+              elif "bookId" in data:
+                  book = data if str(data.get("bookId")) == book_id else None
+              else:
+                  book = next((dict(item, bookId=key) for key, item in data.items() if isinstance(item, dict) and str(key) == book_id), None)
+          elif isinstance(data, list):
+              book = next((item for item in data if isinstance(item, dict) and str(item.get("bookId", "")) == book_id), None)
+          else:
+              book = None
+          if book is None:
+              errcode = payload.get("errcode", payload.get("code")) if isinstance(payload, dict) else None
+              raise SystemExit(f"No catalog for formal bookId; HTTP {response.status_code}; errcode={errcode}; response_type={type(payload).__name__}")
           chapters = book.get("updated") or book.get("chapters") or []
-          chapters = [{"chapter_id":str(c["chapterUid"]), "chapter_index":c.get("chapterIdx")} for c in chapters if c.get("chapterUid") is not None]
-          if not chapters: raise SystemExit("WeRead returned an empty chapter catalog")
-          config = {"curl_config":{"file_path":"curl_command.txt"}, "reading":{"mode":"sequential", "use_curl_data_first":False, "fallback_to_config":True, "books":[{"name":"明朝那些事儿", "book_id":os.environ["ALLOWED_BOOK_ID"], "chapters":chapters}]}}
-          with open("config.yaml", "w", encoding="utf-8") as out: yaml.safe_dump(config, out, allow_unicode=True, sort_keys=False)
-          print(f"已载入限定书籍目录：明朝那些事儿，共 {len(chapters)} 个章节。")
+          chapters = [{"chapter_id": weread_id(item["chapterUid"]), "chapter_index": item.get("chapterIdx")} for item in chapters if item.get("chapterUid") is not None]
+          if not chapters:
+              raise SystemExit("WeRead returned an empty chapter catalog")
+          config = {"curl_config": {"file_path": "curl_command.txt"}, "reading": {"mode": "sequential", "use_curl_data_first": False, "fallback_to_config": True, "books": [{"name": book_title, "book_id": book_hash, "chapters": chapters}]}}
+          with open("config.yaml", "w", encoding="utf-8") as output:
+              yaml.safe_dump(config, output, allow_unicode=True, sort_keys=False)
+          print(f"已载入限定书籍目录：{book_title}，共 {len(chapters)} 个章节。")
           PY
       - name: Resolve target duration
         if: steps.select.outputs.run == 'true'
@@ -96,7 +153,7 @@ jobs:
           TARGET_DURATION: ${{ steps.duration.outputs.value }}
         run: |
           payload="$(python3 -c 'import json, os; duration=os.environ["TARGET_DURATION"]; print(json.dumps({"title":"微信读书任务开始", "body":f"今日阅读任务已启动，目标时长 {duration} 分钟。"}))')"
-          if ! curl --fail --silent --show-error --max-time 15 -X POST "${BARK_SERVER%/}/${BARK_DEVICE_KEY}" -H 'Content-Type: application/json' --data "$payload" --output /dev/null; then echo "::warning::Bark 启动通知发送失败；仍继续运行任务。"; fi
+          if ! curl --fail --silent --show-error --max-time 15 -X POST "${BARK_SERVER%/}/$BARK_DEVICE_KEY" -H 'Content-Type: application/json' --data "$payload" --output /dev/null; then echo "::warning::Bark 启动通知发送失败；仍继续运行任务。"; fi
       - name: Run WeRead Bot
         if: steps.select.outputs.run == 'true'
         env:
