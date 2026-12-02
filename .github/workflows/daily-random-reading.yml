@@ -45,9 +45,10 @@ jobs:
         if: steps.select.outputs.run == 'true'
         env:
           CACHE_HIT: ${{ steps.marker.outputs.cache-hit }}
+          EVENT_NAME: ${{ github.event_name }}
           RUN_DATE: ${{ steps.select.outputs.run_date }}
         run: |
-          if [[ "$CACHE_HIT" == "true" ]]; then echo "execute=false" >> "$GITHUB_OUTPUT"; echo "Today's task already ran; skipping duplicate trigger."; exit 0; fi
+          if [[ "$CACHE_HIT" == "true" && "$EVENT_NAME" != "workflow_dispatch" ]]; then echo "execute=false" >> "$GITHUB_OUTPUT"; echo "Today's scheduled task already ran; skipping duplicate trigger."; exit 0; fi
           echo "$RUN_DATE" > .weread-daily-marker
           echo "execute=true" >> "$GITHUB_OUTPUT"
       - name: Save daily run marker
