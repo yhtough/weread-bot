@@ -2,7 +2,7 @@ name: Daily Random Reading
 
 on:
   schedule:
-    - cron: '0 1-14 * * *'
+    - cron: '7,17,27,37,47,57 1-14 * * *'
       timezone: 'UTC'
   workflow_dispatch:
     inputs:
@@ -27,24 +27,48 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REPOSITORY: ${{ github.repository }}
         run: |
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           today="$(TZ=Asia/Shanghai date +%F)"
+          echo "run_date=$today" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           current_hour="$(TZ=Asia/Shanghai date +%-H)"
           target_hour="$(RUN_DATE="$today" python3 -c 'import hashlib, os; d=os.environ["RUN_DATE"]; r=os.environ["REPOSITORY"]; print(9 + int.from_bytes(hashlib.sha256(f"{r}:{d}".encode()).digest()[:4], "big") % 14)')"
-          if [[ "$current_hour" == "$target_hour" ]]; then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; fi
-      - name: Check out repository
+          if (( current_hour >= target_hour && current_hour <= 22 )); then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Restore daily run marker
+        id: marker
         if: steps.select.outputs.run == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .weread-daily-marker
+          key: weread-daily-${{ steps.select.outputs.run_date }}
+      - name: Gate daily execution
+        id: gate
+        if: steps.select.outputs.run == 'true'
+        env:
+          CACHE_HIT: ${{ steps.marker.outputs.cache-hit }}
+          RUN_DATE: ${{ steps.select.outputs.run_date }}
+        run: |
+          if [[ "$CACHE_HIT" == "true" ]]; then echo "execute=false" >> "$GITHUB_OUTPUT"; echo "Today's task already ran; skipping duplicate trigger."; exit 0; fi
+          echo "$RUN_DATE" > .weread-daily-marker
+          echo "execute=true" >> "$GITHUB_OUTPUT"
+      - name: Save daily run marker
+        if: steps.gate.outputs.execute == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .weread-daily-marker
+          key: weread-daily-${{ steps.select.outputs.run_date }}
+      - name: Check out repository
+        if: steps.gate.outputs.execute == 'true'
         uses: actions/checkout@v4
       - name: Set up Python
-        if: steps.select.outputs.run == 'true'
+        if: steps.gate.outputs.execute == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: Install dependencies
-        if: steps.select.outputs.run == 'true'
+        if: steps.gate.outputs.execute == 'true'
         run: python -m pip install -r requirements.txt
       - name: Load the full allowed book catalog
-        if: steps.select.outputs.run == 'true'
+        if: steps.gate.outputs.execute == 'true'
         env:
           WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
           ALLOWED_BOOK_HASH: a57325c05c8ed3a57224187
@@ -128,7 +152,7 @@ jobs:
           print(f"已载入限定书籍目录：{book_title}，共 {len(chapters)} 个章节。")
           PY
       - name: Resolve target duration
-        if: steps.select.outputs.run == 'true'
+        if: steps.gate.outputs.execute == 'true'
         id: duration
         env:
           INPUT_DURATION: ${{ github.event.inputs.target_duration }}
@@ -139,14 +163,14 @@ jobs:
           if [[ -z "$target_duration" ]]; then target_duration="30-50"; fi
           echo "value=$target_duration" >> "$GITHUB_OUTPUT"
       - name: Check required secrets
-        if: steps.select.outputs.run == 'true'
+        if: steps.gate.outputs.execute == 'true'
         env:
           WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
           BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
         run: |
           if [[ -z "$WEREAD_CURL_STRING" || -z "$BARK_DEVICE_KEY" ]]; then echo "Missing required repository secret." >&2; exit 1; fi
       - name: Send start notification to iPhone
-        if: steps.select.outputs.run == 'true'
+        if: steps.gate.outputs.execute == 'true'
         env:
           BARK_SERVER: ${{ secrets.BARK_SERVER || 'https://api.day.app' }}
           BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
@@ -155,7 +179,7 @@ jobs:
           payload="$(python3 -c 'import json, os; duration=os.environ["TARGET_DURATION"]; print(json.dumps({"title":"微信读书任务开始", "body":f"今日阅读任务已启动，目标时长 {duration} 分钟。"}))')"
           if ! curl --fail --silent --show-error --max-time 15 -X POST "${BARK_SERVER%/}/$BARK_DEVICE_KEY" -H 'Content-Type: application/json' --data "$payload" --output /dev/null; then echo "::warning::Bark 启动通知发送失败；仍继续运行任务。"; fi
       - name: Run WeRead Bot
-        if: steps.select.outputs.run == 'true'
+        if: steps.gate.outputs.execute == 'true'
         env:
           WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
           TARGET_DURATION: ${{ steps.duration.outputs.value }}
@@ -166,8 +190,16 @@ jobs:
           NOTIFICATION_ONLY_ON_FAILURE: 'false'
           TZ: Asia/Shanghai
         run: python weread-bot.py
+      - name: Notify iPhone on workflow failure
+        if: failure() && steps.gate.outputs.execute == 'true'
+        env:
+          BARK_SERVER: ${{ secrets.BARK_SERVER || 'https://api.day.app' }}
+          BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
+        run: |
+          payload='{"title":"微信读书任务失败","body":"今日阅读任务未能完成，请查看 GitHub Actions 运行日志。"}'
+          curl --fail --silent --show-error --max-time 15 -X POST "${BARK_SERVER%/}/$BARK_DEVICE_KEY" -H 'Content-Type: application/json' --data "$payload" --output /dev/null || echo "::warning::Bark 失败通知发送失败。"
       - name: Upload run logs
-        if: always() && steps.select.outputs.run == 'true'
+        if: always() && steps.gate.outputs.execute == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: weread-runtime-${{ github.run_id }}
