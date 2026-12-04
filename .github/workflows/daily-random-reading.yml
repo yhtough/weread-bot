@@ -11,11 +11,14 @@ on:
         required: false
         default: '30-50'
         type: string
+
 permissions:
   contents: read
+
 concurrency:
   group: weread-daily-${{ github.ref }}
   cancel-in-progress: false
+
 jobs:
   read:
     runs-on: ubuntu-latest
@@ -29,10 +32,23 @@ jobs:
         run: |
           today="$(TZ=Asia/Shanghai date +%F)"
           echo "run_date=$today" >> "$GITHUB_OUTPUT"
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           current_hour="$(TZ=Asia/Shanghai date +%-H)"
           target_hour="$(RUN_DATE="$today" python3 -c 'import hashlib, os; d=os.environ["RUN_DATE"]; r=os.environ["REPOSITORY"]; print(9 + int.from_bytes(hashlib.sha256(f"{r}:{d}".encode()).digest()[:4], "big") % 14)')"
-          if (( current_hour >= target_hour && current_hour <= 22 )); then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; fi
+
+          if (( current_hour >= target_hour && current_hour <= 22 )); then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "今日抽中的运行时间：${target_hour}:00（Asia/Shanghai）"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "本次检查不运行；今日抽中 ${target_hour}:00（Asia/Shanghai）。"
+          fi
+
       - name: Restore daily run marker
         id: marker
         if: steps.select.outputs.run == 'true'
@@ -40,6 +56,7 @@ jobs:
         with:
           path: .weread-daily-marker
           key: weread-daily-${{ steps.select.outputs.run_date }}
+
       - name: Gate daily execution
         id: gate
         if: steps.select.outputs.run == 'true'
@@ -48,30 +65,134 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RUN_DATE: ${{ steps.select.outputs.run_date }}
         run: |
-          if [[ "$CACHE_HIT" == "true" && "$EVENT_NAME" != "workflow_dispatch" ]]; then echo "execute=false" >> "$GITHUB_OUTPUT"; echo "Today's scheduled task already ran; skipping duplicate trigger."; exit 0; fi
+          if [[ "$CACHE_HIT" == "true" && "$EVENT_NAME" != "workflow_dispatch" ]]; then
+            echo "execute=false" >> "$GITHUB_OUTPUT"
+            echo "Today's scheduled task already ran; skipping duplicate trigger."
+            exit 0
+          fi
+
           echo "$RUN_DATE" > .weread-daily-marker
           echo "execute=true" >> "$GITHUB_OUTPUT"
+
       - name: Save daily run marker
         if: steps.gate.outputs.execute == 'true'
         uses: actions/cache/save@v4
         with:
           path: .weread-daily-marker
           key: weread-daily-${{ steps.select.outputs.run_date }}
+
       - name: Check out repository
         if: steps.gate.outputs.execute == 'true'
         uses: actions/checkout@v4
+
       - name: Set up Python
         if: steps.gate.outputs.execute == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
       - name: Install dependencies
         if: steps.gate.outputs.execute == 'true'
         run: python -m pip install -r requirements.txt
-      - name: Load the full allowed book catalog
+
+      - name: Renew WeRead cookie
         if: steps.gate.outputs.execute == 'true'
         env:
           WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import uuid
+          import requests
+
+          raw = os.environ["WEREAD_CURL_STRING"]
+          match = (
+              re.search(r"-b '([^']+)'", raw)
+              or re.search(r"-H 'cookie: ([^']+)'", raw, re.I)
+          )
+          if not match:
+              raise SystemExit("无法从 cURL 中提取 Cookie")
+
+          cookies = dict(
+              part.strip().split("=", 1)
+              for part in match.group(1).split(";")
+              if "=" in part
+          )
+          headers = {
+              "Origin": "https://weread.qq.com",
+              "Referer": "https://weread.qq.com/",
+              "User-Agent": "Mozilla/5.0",
+          }
+
+          payloads = [
+              {"rq": "%2Fweb%2Fbook%2Fread", "ql": False},
+              {"rq": "%2Fweb%2Fbook%2Fread", "ql": True},
+              {"rq": "%2Fweb%2Fbook%2Fread"},
+          ]
+
+          new_skey = None
+          for payload in payloads:
+              response = requests.post(
+                  "https://weread.qq.com/web/login/renewal",
+                  headers=headers,
+                  cookies=cookies,
+                  json=payload,
+                  timeout=30,
+              )
+
+              new_skey = response.cookies.get("wr_skey")
+              if not new_skey:
+                  for part in response.headers.get("set-cookie", "").split(","):
+                      if "wr_skey=" in part:
+                          new_skey = part.split("wr_skey=", 1)[1].split(";", 1)[0]
+                          break
+
+              if new_skey:
+                  break
+
+          if not new_skey:
+              raise SystemExit(
+                  "Cookie 续期失败：微信读书未返回 wr_skey；请重新登录并更新 cURL"
+              )
+
+          cookies["wr_skey"] = new_skey
+          cookie_text = "; ".join(
+              f"{key}={value}" for key, value in cookies.items()
+          )
+
+          if re.search(r"-b '([^']+)'", raw):
+              renewed = re.sub(
+                  r"(-b ')([^']+)(')",
+                  lambda m: m.group(1) + cookie_text + m.group(3),
+                  raw,
+                  count=1,
+              )
+          else:
+              renewed = re.sub(
+                  r"(-H 'cookie: )([^']+)(')",
+                  lambda m: m.group(1) + cookie_text + m.group(3),
+                  raw,
+                  count=1,
+                  flags=re.I,
+              )
+
+          print("::add-mask::" + cookie_text)
+
+          delimiter = "WEREAD_" + uuid.uuid4().hex
+          with open(os.environ["GITHUB_ENV"], "a") as env_file:
+              env_file.write(
+                  "WEREAD_CURL_STRING<<" + delimiter + "\n"
+                  + renewed + "\n"
+                  + delimiter + "\n"
+              )
+
+          print("微信读书 Cookie 已续期，后续步骤将使用更新后的 cURL。")
+          PY
+
+      - name: Load the full allowed book catalog
+        if: steps.gate.outputs.execute == 'true'
+        env:
           ALLOWED_BOOK_HASH: a57325c05c8ed3a57224187
         run: |
           python - <<'PY'
@@ -83,75 +204,164 @@ jobs:
           import requests
 
           raw_curl = os.environ["WEREAD_CURL_STRING"]
-          match = re.search(r"-b '([^']+)'", raw_curl) or re.search(r"-H 'cookie: ([^']+)'", raw_curl, re.I)
+          match = (
+              re.search(r"-b '([^']+)'", raw_curl)
+              or re.search(r"-H 'cookie: ([^']+)'", raw_curl, re.I)
+          )
           cookie_string = match.group(1) if match else ""
-          cookies = dict(item.strip().split("=", 1) for item in cookie_string.split(";") if "=" in item)
+          cookies = dict(
+              item.strip().split("=", 1)
+              for item in cookie_string.split(";")
+              if "=" in item
+          )
           if not cookies:
-              raise SystemExit("Could not extract cookies from WEREAD_CURL_STRING")
+              raise SystemExit("无法从续期后的 cURL 中提取 Cookie")
 
-          headers = {"Origin": "https://weread.qq.com", "Referer": "https://weread.qq.com/", "User-Agent": "Mozilla/5.0"}
+          headers = {
+              "Origin": "https://weread.qq.com",
+              "Referer": "https://weread.qq.com/",
+              "User-Agent": "Mozilla/5.0",
+          }
           book_hash = os.environ["ALLOWED_BOOK_HASH"]
-          reader = requests.get(f"https://weread.qq.com/web/reader/{book_hash}", headers=headers, cookies=cookies, timeout=30)
+          reader = requests.get(
+              f"https://weread.qq.com/web/reader/{book_hash}",
+              headers=headers,
+              cookies=cookies,
+              timeout=30,
+          )
           reader.raise_for_status()
-          state_match = re.search(r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*;\s*\(function", reader.text, re.S)
+
+          state_match = re.search(
+              r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*;\s*\(function",
+              reader.text,
+              re.S,
+          )
           if not state_match:
-              raise SystemExit("Could not read target book metadata from WeRead reader page")
+              raise SystemExit("无法从微信读书页面读取书籍信息")
+
           reader_state = json.loads(state_match.group(1))
           book_info = reader_state.get("reader", {}).get("bookInfo", {})
           book_id = str(book_info.get("bookId") or "")
           book_title = str(book_info.get("title") or "")
+
           if not book_id.isdigit():
-              raise SystemExit("Reader page did not provide a numeric catalog bookId")
+              raise SystemExit("书籍页面没有返回有效的 bookId")
           if not book_title.startswith("明朝那些事儿"):
-              raise SystemExit(f"Unexpected title for configured reader URL: {book_title!r}")
+              raise SystemExit(
+                  f"书籍 ID 对应的标题不符合预期：{book_title!r}"
+              )
 
           def weread_id(value):
               value = str(value)
               digest = hashlib.md5(value.encode("utf-8")).hexdigest()
               result = digest[:3]
+
               if re.fullmatch(r"\d+", value):
-                  chunks = [format(int(value[i:i + 9]), "x") for i in range(0, len(value), 9)]
+                  chunks = [
+                      format(int(value[i:i + 9]), "x")
+                      for i in range(0, len(value), 9)
+                  ]
                   type_flag = "3"
               else:
-                  chunks = ["".join(format(ord(char), "x") for char in value)]
+                  chunks = [
+                      "".join(format(ord(char), "x") for char in value)
+                  ]
                   type_flag = "4"
+
               result += type_flag + "2" + digest[-2:]
               for index, chunk in enumerate(chunks):
                   result += format(len(chunk), "x").zfill(2) + chunk
                   if index < len(chunks) - 1:
                       result += "g"
+
               if len(result) < 20:
                   result += digest[:20 - len(result)]
+
               result += hashlib.md5(result.encode("utf-8")).hexdigest()[:3]
               return result
 
-          response = requests.post("https://weread.qq.com/web/book/chapterInfos", headers={**headers, "Content-Type": "application/json;charset=UTF-8"}, cookies=cookies, json={"bookIds": [book_id], "synckeys": [0]}, timeout=30)
+          response = requests.post(
+              "https://weread.qq.com/web/book/chapterInfos",
+              headers={
+                  **headers,
+                  "Content-Type": "application/json;charset=UTF-8",
+              },
+              cookies=cookies,
+              json={"bookIds": [book_id], "synckeys": [0]},
+              timeout=30,
+          )
           response.raise_for_status()
           payload = response.json()
           data = payload.get("data", []) if isinstance(payload, dict) else payload
+
           if isinstance(data, dict):
               if book_id in data and isinstance(data[book_id], dict):
                   book = dict(data[book_id], bookId=book_id)
               elif "bookId" in data:
                   book = data if str(data.get("bookId")) == book_id else None
               else:
-                  book = next((dict(item, bookId=key) for key, item in data.items() if isinstance(item, dict) and str(key) == book_id), None)
+                  book = next(
+                      (
+                          dict(item, bookId=key)
+                          for key, item in data.items()
+                          if isinstance(item, dict) and str(key) == book_id
+                      ),
+                      None,
+                  )
           elif isinstance(data, list):
-              book = next((item for item in data if isinstance(item, dict) and str(item.get("bookId", "")) == book_id), None)
+              book = next(
+                  (
+                      item for item in data
+                      if isinstance(item, dict)
+                      and str(item.get("bookId", "")) == book_id
+                  ),
+                  None,
+              )
           else:
               book = None
+
           if book is None:
-              errcode = payload.get("errcode", payload.get("code")) if isinstance(payload, dict) else None
-              raise SystemExit(f"No catalog; code={payload.get('errCode') if isinstance(payload, dict) else None}; message={payload.get('errMsg') if isinstance(payload, dict) else None!r}; info_type={type(payload.get('info')).__name__ if isinstance(payload, dict) else None}")
+              raise SystemExit("微信读书没有返回指定书籍的目录")
+
           chapters = book.get("updated") or book.get("chapters") or []
-          chapters = [{"chapter_id": weread_id(item["chapterUid"]), "chapter_index": item.get("chapterIdx")} for item in chapters if item.get("chapterUid") is not None]
+          chapters = [
+              {
+                  "chapter_id": weread_id(item["chapterUid"]),
+                  "chapter_index": item.get("chapterIdx"),
+              }
+              for item in chapters
+              if item.get("chapterUid") is not None
+          ]
           if not chapters:
-              raise SystemExit("WeRead returned an empty chapter catalog")
-          config = {"curl_config": {"file_path": "curl_command.txt"}, "reading": {"mode": "sequential", "use_curl_data_first": False, "fallback_to_config": True, "books": [{"name": book_title, "book_id": book_hash, "chapters": chapters}]}}
+              raise SystemExit("微信读书返回的章节目录为空")
+
+          config = {
+              "curl_config": {"file_path": "curl_command.txt"},
+              "reading": {
+                  "mode": "sequential",
+                  "use_curl_data_first": False,
+                  "fallback_to_config": True,
+                  "books": [
+                      {
+                          "name": book_title,
+                          "book_id": book_hash,
+                          "chapters": chapters,
+                      }
+                  ],
+              },
+          }
+
           with open("config.yaml", "w", encoding="utf-8") as output:
-              yaml.safe_dump(config, output, allow_unicode=True, sort_keys=False)
+              yaml.safe_dump(
+                  config,
+                  output,
+                  allow_unicode=True,
+                  sort_keys=False,
+              )
+
           print(f"已载入限定书籍目录：{book_title}，共 {len(chapters)} 个章节。")
           PY
+
       - name: Resolve target duration
         if: steps.gate.outputs.execute == 'true'
         id: duration
@@ -160,16 +370,29 @@ jobs:
           SECRET_DURATION: ${{ secrets.TARGET_DURATION }}
         run: |
           target_duration="$INPUT_DURATION"
-          if [[ -z "$target_duration" ]]; then target_duration="$SECRET_DURATION"; fi
-          if [[ -z "$target_duration" ]]; then target_duration="30-50"; fi
+          if [[ -z "$target_duration" ]]; then
+            target_duration="$SECRET_DURATION"
+          fi
+          if [[ -z "$target_duration" ]]; then
+            target_duration="30-50"
+          fi
           echo "value=$target_duration" >> "$GITHUB_OUTPUT"
+
       - name: Check required secrets
         if: steps.gate.outputs.execute == 'true'
         env:
           WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
           BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
         run: |
-          if [[ -z "$WEREAD_CURL_STRING" || -z "$BARK_DEVICE_KEY" ]]; then echo "Missing required repository secret." >&2; exit 1; fi
+          if [[ -z "$WEREAD_CURL_STRING" ]]; then
+            echo "缺少仓库 Secret：WEREAD_CURL_STRING" >&2
+            exit 1
+          fi
+          if [[ -z "$BARK_DEVICE_KEY" ]]; then
+            echo "缺少仓库 Secret：BARK_DEVICE_KEY" >&2
+            exit 1
+          fi
+
       - name: Send start notification to iPhone
         if: steps.gate.outputs.execute == 'true'
         env:
@@ -178,11 +401,17 @@ jobs:
           TARGET_DURATION: ${{ steps.duration.outputs.value }}
         run: |
           payload="$(python3 -c 'import json, os; duration=os.environ["TARGET_DURATION"]; print(json.dumps({"title":"微信读书任务开始", "body":f"今日阅读任务已启动，目标时长 {duration} 分钟。"}))')"
-          if ! curl --fail --silent --show-error --max-time 15 -X POST "${BARK_SERVER%/}/$BARK_DEVICE_KEY" -H 'Content-Type: application/json' --data "$payload" --output /dev/null; then echo "::warning::Bark 启动通知发送失败；仍继续运行任务。"; fi
+          if ! curl --fail --silent --show-error --max-time 15 \
+            -X POST "${BARK_SERVER%/}/$BARK_DEVICE_KEY" \
+            -H 'Content-Type: application/json' \
+            --data "$payload" \
+            --output /dev/null; then
+            echo "::warning::Bark 启动通知发送失败；仍继续运行任务。"
+          fi
+
       - name: Run WeRead Bot
         if: steps.gate.outputs.execute == 'true'
         env:
-          WEREAD_CURL_STRING: ${{ secrets.WEREAD_CURL_STRING }}
           TARGET_DURATION: ${{ steps.duration.outputs.value }}
           BARK_SERVER: ${{ secrets.BARK_SERVER || 'https://api.day.app' }}
           BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
@@ -191,6 +420,7 @@ jobs:
           NOTIFICATION_ONLY_ON_FAILURE: 'false'
           TZ: Asia/Shanghai
         run: python weread-bot.py
+
       - name: Notify iPhone on workflow failure
         if: failure() && steps.gate.outputs.execute == 'true'
         env:
@@ -198,7 +428,13 @@ jobs:
           BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
         run: |
           payload='{"title":"微信读书任务失败","body":"今日阅读任务未能完成，请查看 GitHub Actions 运行日志。"}'
-          curl --fail --silent --show-error --max-time 15 -X POST "${BARK_SERVER%/}/$BARK_DEVICE_KEY" -H 'Content-Type: application/json' --data "$payload" --output /dev/null || echo "::warning::Bark 失败通知发送失败。"
+          curl --fail --silent --show-error --max-time 15 \
+            -X POST "${BARK_SERVER%/}/$BARK_DEVICE_KEY" \
+            -H 'Content-Type: application/json' \
+            --data "$payload" \
+            --output /dev/null \
+            || echo "::warning::Bark 失败通知发送失败。"
+
       - name: Upload run logs
         if: always() && steps.gate.outputs.execute == 'true'
         uses: actions/upload-artifact@v4
